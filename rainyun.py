@@ -7,7 +7,7 @@ import re
 import time
 
 import cv2
-import ddddocr
+import ICR
 import requests
 from selenium import webdriver
 from selenium.common import TimeoutException
@@ -172,64 +172,40 @@ def get_height_from_style(style):
 def process_captcha():
     try:
         download_captcha_img()
-        if check_captcha():
-            logger.info("开始识别验证码")
-            captcha = cv2.imread("temp/captcha.jpg")
-            with open("temp/captcha.jpg", 'rb') as f:
-                captcha_b = f.read()
-            bboxes = det.detection(captcha_b)
-            result = dict()
-            for i in range(len(bboxes)):
-                x1, y1, x2, y2 = bboxes[i]
-                spec = captcha[y1:y2, x1:x2]
-                cv2.imwrite(f"temp/spec_{i + 1}.jpg", spec)
-                for j in range(3):
-                    similarity, matched = compute_similarity(f"temp/sprite_{j + 1}.jpg", f"temp/spec_{i + 1}.jpg")
-                    similarity_key = f"sprite_{j + 1}.similarity"
-                    position_key = f"sprite_{j + 1}.position"
-                    if similarity_key in result.keys():
-                        if float(result[similarity_key]) < similarity:
-                            result[similarity_key] = similarity
-                            result[position_key] = f"{int((x1 + x2) / 2)},{int((y1 + y2) / 2)}"
-                    else:
-                        result[similarity_key] = similarity
-                        result[position_key] = f"{int((x1 + x2) / 2)},{int((y1 + y2) / 2)}"
-            if check_answer(result):
-                for i in range(3):
-                    similarity_key = f"sprite_{i + 1}.similarity"
-                    position_key = f"sprite_{i + 1}.position"
-                    positon = result[position_key]
-                    logger.info(f"图案 {i + 1} 位于 ({positon})，匹配率：{result[similarity_key]}")
-                    slideBg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
-                    style = slideBg.get_attribute("style")
-                    x, y = int(positon.split(",")[0]), int(positon.split(",")[1])
-                    width_raw, height_raw = captcha.shape[1], captcha.shape[0]
-                    width, height = float(get_width_from_style(style)), float(get_height_from_style(style))
-                    x_offset, y_offset = float(-width / 2), float(-height / 2)
-                    final_x, final_y = int(x_offset + x / width_raw * width), int(y_offset + y / height_raw * height)
-                    ActionChains(driver).move_to_element_with_offset(slideBg, final_x, final_y).click().perform()
-                confirm = wait.until(
-                    EC.element_to_be_clickable((By.XPATH, '//*[@id="tcStatus"]/div[2]/div[2]/div/div')))
-                logger.info("提交验证码")
-                confirm.click()
-                time.sleep(5)
-                result = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="tcOperation"]')))
-                if result.get_attribute("class") == 'tc-opera pointer show-success':
-                    logger.info("验证码通过")
-                    return
-                else:
-                    logger.error("验证码未通过，正在重试")
-            else:
-                logger.error("验证码识别失败，正在重试")
-        else:
-            logger.error("当前验证码识别率低，尝试刷新")
-        reload = driver.find_element(By.XPATH, '//*[@id="reload"]')
+        logger.info("开始识别验证码")
+        captcha = cv2.imread("temp/captcha.jpg")
+        result = ICR.main("temp/captcha.jpg", "temp/sprite.jpg")
+        for info in result:
+            x, y, width_box, height_box = info["bg_rect"]
+            x += width_box / 2
+            y += height_box / 2
+            logger.info(f"图案 {info['sprite_idx'] + 1} 位于 ({int(x)}, {int(y)})")
+            slide_bg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
+            style = slide_bg.get_attribute("style")
+            width_raw, height_raw = captcha.shape[1], captcha.shape[0]
+            width, height = float(get_width_from_style(style)), float(get_height_from_style(style))
+            final_x = int(-width / 2 + x / width_raw * width)
+            final_y = int(-height / 2 + y / height_raw * height)
+            ActionChains(driver).move_to_element_with_offset(slide_bg, final_x, final_y).click().perform()
+        confirm = wait.until(
+            EC.element_to_be_clickable((By.XPATH, '//*[@id="tcStatus"]/div[2]/div[2]/div/div')))
+        logger.info("提交验证码")
+        confirm.click()
         time.sleep(5)
-        reload.click()
+        result = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="tcOperation"]')))
+        if result.get_attribute("class") == 'tc-opera pointer show-success':
+            logger.info("验证码通过")
+            return
+        logger.error("验证码未通过，正在重试")
+        reload_button = driver.find_element(By.XPATH, '//*[@id="reload"]')
+        time.sleep(5)
+        reload_button.click()
         time.sleep(5)
         process_captcha()
     except TimeoutException:
         logger.error("获取验证码图片失败")
+
+
 
 
 def download_captcha_img():
@@ -248,49 +224,6 @@ def download_captcha_img():
     logger.info("开始下载验证码图片(2): " + img2_url)
     download_image(img2_url, "sprite.jpg")
 
-
-def check_captcha() -> bool:
-    raw = cv2.imread("temp/sprite.jpg")
-    for i in range(3):
-        w = raw.shape[1]
-        temp = raw[:, w // 3 * i: w // 3 * (i + 1)]
-        cv2.imwrite(f"temp/sprite_{i + 1}.jpg", temp)
-        with open(f"temp/sprite_{i + 1}.jpg", mode="rb") as f:
-            temp_rb = f.read()
-        if ocr.classification(temp_rb) in ["0", "1"]:
-            return False
-    return True
-
-
-# 检查是否存在重复坐标，快速判断识别错误
-def check_answer(d: dict) -> bool:
-    flipped = dict()
-    for key in d.keys():
-        flipped[d[key]] = key
-    return len(d.values()) == len(flipped.keys())
-
-
-def compute_similarity(img1_path, img2_path):
-    img1 = cv2.imread(img1_path, cv2.IMREAD_GRAYSCALE)
-    img2 = cv2.imread(img2_path, cv2.IMREAD_GRAYSCALE)
-
-    sift = cv2.SIFT_create()
-    kp1, des1 = sift.detectAndCompute(img1, None)
-    kp2, des2 = sift.detectAndCompute(img2, None)
-
-    if des1 is None or des2 is None:
-        return 0.0, 0
-
-    bf = cv2.BFMatcher()
-    matches = bf.knnMatch(des1, des2, k=2)
-
-    good = [m for m_n in matches if len(m_n) == 2 for m, n in [m_n] if m.distance < 0.8 * n.distance]
-
-    if len(good) == 0:
-        return 0.0, 0
-
-    similarity = len(good) / len(matches)
-    return similarity, len(good)
 
 
 if __name__ == "__main__":
@@ -311,7 +244,7 @@ if __name__ == "__main__":
 
         # 以下为代码执行区域，请勿修改！
 
-        ver = "2.2"
+        ver = "2.3"
         logger.info("------------------------------------------------------------------")
         logger.info(f"雨云签到工具 v{ver} by SerendipityR ~")
         logger.info("Github发布页: https://github.com/SerendipityR-2022/Rainyun-Qiandao")
@@ -321,9 +254,6 @@ if __name__ == "__main__":
         if not debug:
             logger.info(f"随机延时等待 {delay} 分钟 {delay_sec} 秒")
             time.sleep(delay * 60 + delay_sec)
-        logger.info("初始化 ddddocr")
-        ocr = ddddocr.DdddOcr(ocr=True, show_ad=False)
-        det = ddddocr.DdddOcr(det=True, show_ad=False)
         logger.info("初始化 Selenium")
         driver = init_selenium()
         # 过 Selenium 检测
